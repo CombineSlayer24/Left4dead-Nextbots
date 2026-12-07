@@ -35,6 +35,7 @@ local CORE = {
 	"terror/zombiebot/zombiebotactivityflags.lua",
 	"terror/zombiebot/zombiebotbody.lua",
 	"terror/zombiebot/zombiebotlocomotion.lua",
+	"terror/terrornavclimb.lua",
 	"terror/zombiebot/zombiebotvision.lua",
 	"terror/zombiebot/zombiebotintention.lua",
 	"terror/zombiebot/infected/infected.lua",

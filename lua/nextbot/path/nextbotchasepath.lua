@@ -6,6 +6,19 @@ NB = NB or {}
 
 local nb_path_draw = CreateConVar( "nb_debug_path", "0", FCVAR_CHEAT, "Draw infected paths" )
 
+local SEG_CLIMB_UP = 2
+
+-- Planned climbs get the L4D climb animation before the engine path follower turns them into a physics jump
+local function PlannedClimb( pf, mover )
+	if not ( mover and mover.CheckClimb and pf.m_path:IsValid() ) then return false end
+
+	local goal = pf.m_path:GetCurrentGoal()
+	if not goal or goal.type ~= SEG_CLIMB_UP then return false end
+
+	mover:CheckClimb( pf )
+	return mover.m_climb ~= nil
+end
+
 --------------------------------------------------------------------------------------------------------------
 -- PathFollower
 --------------------------------------------------------------------------------------------------------------
@@ -59,7 +72,15 @@ function PathFollower:Update( me )
 	if not path:IsValid() then return end
 
 	local mover = me:GetLocomotionInterface()
-	if mover and mover.m_climb then return end
+	if mover and ( mover.m_climb or mover.m_ladder ) then return end
+
+	-- ladders are ours - the engine would mount and never get off
+	if mover and mover.LadderUpdate and mover:LadderUpdate( self, path:GetCurrentGoal() ) then
+		if nb_path_draw:GetBool() then path:Draw() end
+		return
+	end
+
+	if PlannedClimb( self, mover ) then return end
 
 	path:Update( me )
 
@@ -75,6 +96,17 @@ function PathFollower:Update( me )
 end
 
 function PathFollower:IsValid() return self.m_path:IsValid() end
+
+-- Called by the locomotor after using a ladder: the engine path cursor can't tell we got past it
+function PathFollower:OnLadderFinished( me )
+	if not self.m_path:IsValid() then return end
+	if CurTime() < ( self.m_ladderRepathTime or 0 ) then return end
+	self.m_ladderRepathTime = CurTime() + 0.5
+
+	if not self:Compute( me, self.m_path:GetEnd() ) then
+		me:NB_Event( "OnMoveToFailure", self, "FAIL_NO_PATH_EXISTS" )
+	end
+end
 
 function PathFollower:Invalidate()
 	self.m_path:Invalidate()
@@ -143,7 +175,15 @@ function ChasePath:Update( me, subject )
 	if not IsValid( subject ) then return end
 
 	local mover = me:GetLocomotionInterface()
-	if mover and mover.m_climb then return end
+	if mover and ( mover.m_climb or mover.m_ladder ) then return end
+
+	-- ladders are ours - the engine would mount and never get off
+	if self.m_path:IsValid() and mover and mover.LadderUpdate and mover:LadderUpdate( self, self.m_path:GetCurrentGoal() ) then
+		if nb_path_draw:GetBool() then self.m_path:Draw() end
+		return
+	end
+
+	if PlannedClimb( self, mover ) then return end
 
 	if not self.m_failTimer:IsElapsed() then
 		-- recently failed to find a path - don't hammer the pathfinder
@@ -185,6 +225,12 @@ function ChasePath:Update( me, subject )
 	if nb_path_draw:GetBool() then path:Draw() end
 
 	if mover and mover.CheckClimb then mover:CheckClimb( self ) end
+end
+
+-- Called by the locomotor after using a ladder
+function ChasePath:OnLadderFinished( me )
+	-- Chase recomputes an invalid path right away
+	self:Invalidate()
 end
 
 -- Predict where the subject will be (used by actions that lead their target)

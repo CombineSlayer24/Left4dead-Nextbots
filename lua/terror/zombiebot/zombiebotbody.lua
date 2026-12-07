@@ -395,8 +395,8 @@ function Body:ApplyMotionControl( interval, fromCycle, toCycle )
 	local me = self.m_me
 
 	local mover = me:GetLocomotionInterface()
-	if mover and mover.m_climb then
-		-- the locomotor drives ledge climbs so they land exactly on the ledge
+	if mover and ( mover.m_climb or mover.m_ladder ) then
+		-- the locomotor drives ledge climbs and ladders itself
 		self.m_motionVelocity = Vector( 0, 0, 0 )
 		return
 	end

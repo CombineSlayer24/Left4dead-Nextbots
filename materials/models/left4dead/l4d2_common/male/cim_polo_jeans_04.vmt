@@ -1,8 +1,0 @@
-patch
-{
-	include "materials/models/left4dead/l4d2_common/ci_body_shared.vmt"
-	insert
-	{
-		$baseTexture "models/left4dead/l4d2_common/male/cim_polo_jeans_04"
-	}
-}

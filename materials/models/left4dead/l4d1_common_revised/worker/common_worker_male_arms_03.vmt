@@ -1,8 +1,0 @@
-patch
-{
-	include "materials/models/left4dead/l4d1_common/common_infected_shared.vmt"
-	insert
-	{
-		$baseTexture "models/left4dead/l4d1_common_revised/worker/common_worker_male_arms_03"
-	}
-}

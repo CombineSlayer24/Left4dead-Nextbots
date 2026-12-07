@@ -1,8 +1,0 @@
-patch
-{
-	include "materials/models/left4dead/l4d2_common/ci_body_shared_riot_l4d1.vmt"
-	insert
-	{
-		$baseTexture "models/left4dead/l4d2_common/l4d1/cim_riot_l4d1_03"
-	}
-}

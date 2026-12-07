@@ -1,9 +1,0 @@
-// Texture by https://steamcommunity.com/profiles/76561199076737556
-patch
-{
-	include "materials/models/left4dead/l4d1_common/common_infected_shared.vmt"
-	insert
-	{
-		$baseTexture "models/left4dead/l4d2_common/l4d1/common_male_head_tls_04"
-	}
-}

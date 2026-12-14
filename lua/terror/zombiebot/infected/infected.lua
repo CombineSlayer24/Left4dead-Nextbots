@@ -302,7 +302,8 @@ function Infected:RunAmbientMob( goal )
 end
 function Infected:IsAmbientMob() return self.m_ambientMob end
 
-function Infected:IsIT() return false end
+-- IT = covered in Boomer bile / a vomit jar (set by the survivor throwables)
+function Infected:IsIT() return ( self.L4DBiledUntil or 0 ) > CurTime() end
 function Infected:HasInfectedFlags( flags ) return bit.band( self.m_infectedFlags, flags ) == flags end
 function Infected:ReactToSurvivorVisibility() return true end
 function Infected:ReactToSurvivorNoise() return true end

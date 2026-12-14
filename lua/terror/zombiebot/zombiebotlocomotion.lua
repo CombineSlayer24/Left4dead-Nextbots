@@ -176,6 +176,16 @@ function Loco:Update( interval )
 	loco:SetDesiredSpeed( math.min( self.m_desiredSpeed, self:GetSpeedLimit() ) )
 
 	self:ResolveZombieCollisions()
+	self:ResolvePlayerOverlap()
+
+	local bumps = self.m_pendingBumps
+	if bumps then
+		self.m_pendingBumps = nil
+		for _, b in ipairs( bumps ) do
+			if not IsValid( me ) then break end
+			if IsValid( b[ 1 ] ) then self:ReportBump( b[ 1 ], b[ 2 ], b[ 3 ], b[ 4 ] ) end
+		end
+	end
 
 	self.m_approachedThisTick = false
 end
@@ -183,6 +193,54 @@ end
 --------------------------------------------------------------------------------------------------------------
 -- Push away from overlapping neighbors (we can't collide with other infected)
 --------------------------------------------------------------------------------------------------------------
+-- L4D's DetectCollision tells both bots when one moves into the other. GMod infected never collide
+-- with each other, so bumps (which can start a z_brawl_chance fight) are reported from here instead.
+local CONTACT_MIN_SPEED = 20
+local CONTACT_REPEAT_INTERVAL = 1.0
+-- infected standing this far beyond touching hulls are "too close" (they can start a z_brawl_chance fight too)
+local TOO_CLOSE_MARGIN = 4
+
+local function PairTimer( loco, key, them, now )
+	local times = loco[ key ]
+	if not times then
+		times = setmetatable( {}, { __mode = "k" } )
+		loco[ key ] = times
+	end
+	if ( times[ them ] or 0 ) > now then return false end
+	times[ them ] = now + CONTACT_REPEAT_INTERVAL
+	return true
+end
+
+function Loco:ReportBump( them, dx, dy, dist )
+	local me = self.m_me
+	local now = CurTime()
+	local vel = self:GetVelocity()
+
+	-- only the one moving into the other bumps (dx, dy point from them to us)
+	if vel:Length2D() >= CONTACT_MIN_SPEED and ( vel.x * -dx + vel.y * -dy ) / dist > 0 then
+		if not PairTimer( self, "m_bumpTimes", them, now ) then return end
+
+		-- they're told too - don't let them also count us as merely standing too close
+		local theirLoco = them.GetLocomotionInterface and them:GetLocomotionInterface()
+		if theirLoco and theirLoco.ReportBump then PairTimer( theirLoco, "m_closeTimes", me, now ) end
+		PairTimer( self, "m_closeTimes", them, now )
+
+		me:NB_Event( "OnContact", them )
+		if IsValid( me ) and IsValid( them ) and them.NB_Event then
+			them:NB_Event( "OnContact", me )
+		end
+		return
+	end
+
+	-- not moving into them, but standing too close. Each infected reports this for itself, and only
+	-- the brawl roll listens - real contact reactions (stumbling, ending LostVictim, ...) need a bump.
+	local myBody, theirBody = me:GetBodyInterface(), them.GetBodyInterface and them:GetBodyInterface()
+	if not ( myBody:IsPostureMobile() and theirBody and theirBody.IsPostureMobile and theirBody:IsPostureMobile() ) then return end
+	if not PairTimer( self, "m_closeTimes", them, now ) then return end
+
+	me:NB_Event( "OnFriendTooClose", them )
+end
+
 function Loco:ResolveZombieCollisions()
 	local me = self.m_me
 	local neighbors = me.m_neighbors
@@ -195,6 +253,8 @@ function Loco:ResolveZombieCollisions()
 
 	local push = Vector( 0, 0, 0 )
 	local any = false
+	local bumped
+	local closeRange = hullWidth + TOO_CLOSE_MARGIN
 
 	for i = 1, #neighbors do
 		local them = neighbors[ i ]
@@ -203,20 +263,29 @@ function Loco:ResolveZombieCollisions()
 			if math.abs( themPos.z - pos.z ) < hullHeight then
 				local dx, dy = pos.x - themPos.x, pos.y - themPos.y
 				local distSq = dx * dx + dy * dy
-				if distSq < hullWidth * hullWidth then
+				if distSq < closeRange * closeRange then
 					local dist = math.sqrt( distSq )
 					if dist < 0.1 then
 						-- exactly overlapping, pick a direction based on entindex
 						local a = me:EntIndex()
 						dx, dy, dist = math.cos( a ), math.sin( a ), 1
 					end
-					local overlap = ( hullWidth - dist ) / hullWidth
-					push.x = push.x + dx / dist * overlap
-					push.y = push.y + dy / dist * overlap
-					any = true
+					if dist < hullWidth then
+						local overlap = ( hullWidth - dist ) / hullWidth
+						push.x = push.x + dx / dist * overlap
+						push.y = push.y + dy / dist * overlap
+						any = true
+					end
+					bumped = bumped or {}
+					bumped[ #bumped + 1 ] = { them, dx, dy, dist }
 				end
 			end
 		end
+	end
+
+	-- events may change our action (or kill us), so they're sent after the push (from Update)
+	if bumped then
+		self.m_pendingBumps = bumped
 	end
 
 	if not any then return end
@@ -235,6 +304,93 @@ function Loco:ResolveZombieCollisions()
 
 	if not tr.StartSolid then
 		me:SetPos( tr.HitPos - Vector( 0, 0, 4 ) )
+	end
+end
+
+--------------------------------------------------------------------------------------------------------------
+-- Player movement passes through us (terrorplayercollision.lua), so step out of any player overlapping
+-- our hull. Players are never moved here - teleporting a predicted player causes its own rubber-banding.
+-- The engine can't report a player walking into us anymore, so that contact is reported from here.
+--------------------------------------------------------------------------------------------------------------
+local OVERLAP_EPSILON = 0.5
+local SEPARATION_GAP = 1
+local PLAYER_CONTACT_INTERVAL = 0.5
+
+local function ShouldSeparateFrom( ply )
+	return ply:Alive() and ply:GetMoveType() ~= MOVETYPE_NOCLIP and ply:GetObserverMode() == OBS_MODE_NONE
+		and ply:GetSolid() ~= SOLID_NONE and ply:GetCollisionGroup() ~= COLLISION_GROUP_DEBRIS
+end
+
+function Loco:ResolvePlayerOverlap()
+	local me = self.m_me
+	if self.m_climb or self.m_ladder then return end
+
+	local pos = me:GetPos()
+	local body = me:GetBodyInterface()
+	local half = body:GetHullWidth() / 2
+	local top = pos.z + body:GetHullHeight()
+	local contacts
+
+	for _, ply in player.Iterator() do
+		if ShouldSeparateFrom( ply ) then
+			local pmin, pmax = ply:WorldSpaceAABB()
+			local ox = math.min( pos.x + half, pmax.x ) - math.max( pos.x - half, pmin.x )
+			local oy = math.min( pos.y + half, pmax.y ) - math.max( pos.y - half, pmin.y )
+			local oz = math.min( top, pmax.z ) - math.max( pos.z, pmin.z )
+
+			if ox > OVERLAP_EPSILON and oy > OVERLAP_EPSILON and oz > OVERLAP_EPSILON then
+				-- leave along the axis that needs the shortest move, away from the player's center
+				local dx = pos.x - ( pmin.x + pmax.x ) * 0.5
+				local dy = pos.y - ( pmin.y + pmax.y ) * 0.5
+				local dir
+				if ox < oy then
+					dir = Vector( dx < 0 and -1 or 1, 0, 0 )
+				else
+					dir = Vector( 0, dy < 0 and -1 or 1, 0 )
+				end
+				local delta = dir * ( math.min( ox, oy ) + SEPARATION_GAP )
+
+				local up = Vector( 0, 0, 4 )
+				local tr = util.TraceHull( {
+					start = pos + up, endpos = pos + up + delta,
+					mins = body:GetHullMins(), maxs = body:GetHullMaxs(), mask = MASK_NPCSOLID,
+					filter = function( e ) return e ~= me and e ~= ply and e:GetClass() ~= INFECTED_CLASS end,
+				} )
+
+				-- if we're boxed in, stay put - the player can still walk out of us
+				if not tr.StartSolid and tr.Fraction >= 1 then
+					me:SetPos( tr.HitPos - up )
+					pos = me:GetPos()
+				end
+
+				-- stop driving into them
+				local vel = self.m_loco:GetVelocity()
+				local into = vel.x * -dir.x + vel.y * -dir.y
+				if into > 0 then
+					self.m_loco:SetVelocity( Vector( vel.x + dir.x * into, vel.y + dir.y * into, vel.z ) )
+				end
+
+				contacts = contacts or {}
+				contacts[ #contacts + 1 ] = ply
+			end
+		end
+	end
+
+	if not contacts then return end
+
+	-- events can change our action (or kill us), so they're sent last
+	local now = CurTime()
+	local times = self.m_playerContactTimes
+	if not times then
+		times = setmetatable( {}, { __mode = "k" } )
+		self.m_playerContactTimes = times
+	end
+	for _, ply in ipairs( contacts ) do
+		if not IsValid( me ) then return end
+		if IsValid( ply ) and ( times[ ply ] or 0 ) <= now then
+			times[ ply ] = now + PLAYER_CONTACT_INTERVAL
+			me:NB_Event( "OnContact", ply )
+		end
 	end
 end
 
@@ -397,11 +553,18 @@ function Loco:CheckClimb( pf )
 		return
 	end
 
-	local mask = body:GetSolidMask()
+	local landing = Terror.ZombieBot.FindClimbLedge( me, feet, climbDir, hullWidth, stepHeight, body:GetCrouchHullHeight(), self:GetMaxJumpHeight(), body:GetSolidMask() )
+	if landing then
+		return self:ClimbUpToLedge( landing, climbDir )
+	end
+end
+
+-- PathFollower::Climb's ledge search: the landing spot on top of whatever blocks 'climbDir' right in front
+-- of 'feet', or nil. Shared with the Tank bot (terror/tank/tankbot.lua).
+function Terror.ZombieBot.FindClimbLedge( me, feet, climbDir, hullWidth, stepHeight, crouchHeight, maxJump, mask )
+	local halfSize = hullWidth / 2
 	local filter = ClimbTraceFilter( me )
 	local minLedgeHeight = stepHeight + 0.1
-	local crouchHeight = body:GetCrouchHullHeight()
-	local maxJump = self:GetMaxJumpHeight()
 	local hullMin = Vector( -halfSize, -halfSize, minLedgeHeight )
 
 	-- find the highest height we can stand at our current location (back up a little if we're against a lip)
@@ -451,11 +614,35 @@ function Loco:CheckClimb( pf )
 						debugoverlay.Line( feet, landing, 5, Color( 0, 255, 0 ), true )
 						debugoverlay.Cross( landing, 5, 5, Color( 0, 255, 0 ), true )
 					end
-					return self:ClimbUpToLedge( landing, climbDir )
+					return landing
 				end
 			end
 		end
 	end
+
+	return nil
+end
+
+-- The (horizontal) normal of the wall we're about to climb, or nil if there's nothing solid to climb
+function Terror.ZombieBot.FindClimbFace( me, feet, landingForward, hullWidth, stepHeight, ledgeHeight, mask )
+	-- find actual climbing surface - use narrow hull for more accuracy with shallow glancing hits
+	local hullBottom = Vector( -1, -1, stepHeight + 0.1 )
+	local hullTop = Vector( 1, 1, math.max( ledgeHeight - 1, hullBottom.z + 0.1 ) )
+	local face = Trace( feet, feet + landingForward * 3 * hullWidth, hullBottom, hullTop, mask, ClimbTraceFilter( me ) )
+
+	if not face.Hit or face.StartSolid then return nil end
+
+	local ledgeNormal = Vector( face.HitNormal.x, face.HitNormal.y, 0 )
+	if ledgeNormal:Length2D() < 0.1 then
+		ledgeNormal = -landingForward
+	end
+	ledgeNormal:Normalize()
+	return ledgeNormal
+end
+
+-- Climb activity for a ledge this high (the Tank picks by its own animations' heights)
+function Loco:SelectClimbActivity( ledgeHeight )
+	return SelectClimbActivity( self.m_me, ledgeHeight )
 end
 
 -- Initiate a climb to an adjacent high ledge
@@ -467,26 +654,15 @@ function Loco:ClimbUpToLedge( landingGoal, landingForward )
 	local feet = me:GetPos()
 	local ledgeHeight = landingGoal.z - feet.z
 
-	local climbActivity = SelectClimbActivity( me, ledgeHeight )
+	local climbActivity = self:SelectClimbActivity( ledgeHeight )
 	if not climbActivity then return false end
 
-	-- find actual climbing surface - use narrow hull for more accuracy with shallow glancing hits
-	local hullWidth = body:GetHullWidth()
-	local hullBottom = Vector( -1, -1, self:GetStepHeight() + 0.1 )
-	local hullTop = Vector( 1, 1, math.max( ledgeHeight - 1, hullBottom.z + 0.1 ) )
-	local face = Trace( feet, feet + landingForward * 3 * hullWidth, hullBottom, hullTop, body:GetSolidMask(), ClimbTraceFilter( me ) )
-
-	if not face.Hit or face.StartSolid then
+	local ledgeNormal = Terror.ZombieBot.FindClimbFace( me, feet, landingForward, body:GetHullWidth(), self:GetStepHeight(), ledgeHeight, body:GetSolidMask() )
+	if not ledgeNormal then
 		-- its better to be stuck than to climb thru thin air
 		self.m_loco:SetVelocity( Vector( 0, 0, 0 ) )
 		return false
 	end
-
-	local ledgeNormal = Vector( face.HitNormal.x, face.HitNormal.y, 0 )
-	if ledgeNormal:Length2D() < 0.1 then
-		ledgeNormal = -landingForward
-	end
-	ledgeNormal:Normalize()
 
 	-- match ledge orientation
 	if not self:StartScriptedClimb( climbActivity, landingGoal, ( -ledgeNormal ):Angle().y, self.m_loco:GetGravity() ) then
@@ -773,6 +949,7 @@ function Loco:MountLadder( pf, ladder, area, up )
 		ladder = ladder,
 		area = area,
 		up = up,
+		pos = Vector( spot ),
 		pf = pf,
 		act = act,
 		flags = flags,
@@ -863,8 +1040,10 @@ function Loco:UpdateLadder( interval )
 	local dz = self:LadderStep( L, interval )
 	if not L.up then dz = -dz end
 
-	-- ladders may be sloped - assign XY based on our Z position on the ladder
-	local feet = me:GetPos()
+	-- ladders may be sloped - assign XY based on our Z position on the ladder.
+	-- Our height on the ladder is tracked here, not read back from GetPos: the engine locomotor doesn't know we're
+	-- on a ladder and snaps our feet back onto the floor while it's within step height, so we'd climb in place.
+	local feet = L.pos
 	local z = feet.z + dz
 	local height = top.z - bottom.z
 	local t = height > 0 and ( z - bottom.z ) / height or 0
@@ -887,6 +1066,7 @@ function Loco:UpdateLadder( interval )
 	self.m_loco:SetVelocity( Vector( 0, 0, 0 ) )
 
 	feet = me:GetPos()
+	L.pos = feet
 
 	if L.up then
 		-- must use dismount goal area to find the actual top, in case of rough terrain at the end of the ladder

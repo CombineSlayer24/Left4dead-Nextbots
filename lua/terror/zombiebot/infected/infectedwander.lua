@@ -268,6 +268,24 @@ function InfectedWander:OnInjured( me, info )
 end
 
 --------------------------------------------------------------------------------------------------------------
+-- Roll z_brawl_chance against a friend who bumped us (or is standing too close)
+--------------------------------------------------------------------------------------------------------------
+local function TryBrawl( self, other )
+	if self.m_ignoreFriendContactTimer:IsElapsed() then
+		-- don't attack witches
+		if NB.RandomInt( 0, 100 ) < ZombieBrawlChance:GetInt() and not string.find( other:GetClass(), "witch", 1, true ) then
+			-- dont touch me!
+			return self:TryChangeTo( Terror.Actions.InfectedAttack:New( other ) )
+		else
+			-- ignore bumps for a bit
+			self.m_ignoreFriendContactTimer:Start( 3.0 )
+		end
+	end
+
+	return self:TryContinue()
+end
+
+--------------------------------------------------------------------------------------------------------------
 -- If an excited friend bumps into us, become alert
 --------------------------------------------------------------------------------------------------------------
 function InfectedWander:OnContact( me, other )
@@ -290,17 +308,21 @@ function InfectedWander:OnContact( me, other )
 			if other:IsOnFire() or ( body and body.IsArousal and body:IsArousal( NB.INTENSE ) ) then
 				-- get out of the way
 				return self:TrySuspendFor( Terror.Actions.InfectedShoved:New( other ) )
-			elseif self.m_ignoreFriendContactTimer:IsElapsed() then
-				-- don't attack witches
-				if NB.RandomInt( 0, 100 ) < ZombieBrawlChance:GetInt() and not string.find( other:GetClass(), "witch", 1, true ) then
-					-- dont touch me!
-					return self:TryChangeTo( Terror.Actions.InfectedAttack:New( other ) )
-				else
-					-- ignore bumps for a bit
-					self.m_ignoreFriendContactTimer:Start( 3.0 )
-				end
 			end
+
+			return TryBrawl( self, other )
 		end
+	end
+
+	return self:TryContinue()
+end
+
+--------------------------------------------------------------------------------------------------------------
+-- GMod: a calm friend lingering against us (see Loco:ReportBump) gets the same brawl roll as a bump
+--------------------------------------------------------------------------------------------------------------
+function InfectedWander:OnFriendTooClose( me, other )
+	if IsValid( other ) and Terror.IsAlive( other ) and other:IsNextBot() and not other:IsOnFire() then
+		return TryBrawl( self, other )
 	end
 
 	return self:TryContinue()

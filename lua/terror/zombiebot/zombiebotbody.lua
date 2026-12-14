@@ -79,6 +79,17 @@ local function GetModelInfo( ent )
 		end
 	end
 
+	-- per-actor activity aliases (e.g. the Tank model's ACT_RUN plays as the common ACT_TERROR_RUN_INTENSE).
+	-- The cache is per model, so every entity using a model must share its alias table.
+	local aliases = ent.ActivityAliases
+	if aliases then
+		for alias, real in pairs( aliases ) do
+			if not info.acts[ alias ] and info.acts[ real ] then
+				info.acts[ alias ] = info.acts[ real ]
+			end
+		end
+	end
+
 	modelCache[ mdl ] = info
 	return info
 end

@@ -91,6 +91,9 @@ end
 --------------------------------------------------------------------------------------------------------------
 -- If we bump anything, ragdoll
 function InfectedBurn:OnContact( me, other )
+	-- L4D never reported infected touching each other; only bumping into the world/survivors ragdolls us
+	if Terror.IsInfected( other ) then return self:TryContinue() end
+
 	BecomeRagdoll( me )
 	return self:TryDone()
 end

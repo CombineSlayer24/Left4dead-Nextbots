@@ -168,6 +168,10 @@ end
 -- Called by ZombieBotBody after advancing the animation. Many L4D model events (AE_ATTACK_HIT) are not
 -- registered in GMod, so if the model never dispatches them we synthesize them at the hit point.
 function ENT:InfectedDispatchAnimEvents( fromCycle, toCycle )
+	if Terror.ZombieBot.DispatchFootsteps then
+		Terror.ZombieBot.DispatchFootsteps( self, fromCycle, toCycle )
+	end
+
 	if self.m_realAttackEvents then return end
 
 	local act = self.m_body:GetActivity()
@@ -345,13 +349,6 @@ function ENT:Think()
 		self.m_landingVelocityZ = self.loco:GetVelocity().z
 	end
 end
-
---------------------------------------------------------------------------------------------------------------
--- Collision: infected never block each other
---------------------------------------------------------------------------------------------------------------
-hook.Add( "ShouldCollide", "Terror.InfectedCollide", function( a, b )
-	if a:GetClass() == "infected" and b:GetClass() == "infected" then return false end
-end )
 
 --------------------------------------------------------------------------------------------------------------
 -- Shoving with +use

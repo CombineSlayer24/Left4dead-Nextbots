@@ -33,7 +33,8 @@ local z_breakable_damage              = CreateConVar( "z_breakable_damage", "4",
 local z_attack_incapacitated_damage   = CreateConVar( "z_attack_incapacitated_damage", "10", CVAR_FLAGS )
 
 -- GMod: doors have no breakable prop_data health, so pounding accumulates against this
-local z_door_health = CreateConVar( "z_door_health", "600", CVAR_FLAGS, "Pound damage a door absorbs before the infected force it open (GMod)" )
+local z_door_health = CreateConVar( "z_door_health", "600", CVAR_FLAGS, "Pound damage a door absorbs before the infected break it (GMod)" )
+local z_door_debris_time = CreateConVar( "z_door_debris_time", "30", CVAR_FLAGS, "Seconds a broken door stays on the ground before it is removed, 0 = keep (GMod)" )
 
 local MOTION_CONTROLLED_XY = NB.MOTION_CONTROLLED_XY
 
@@ -109,11 +110,64 @@ end
 
 -- Is this door (still) shut, i.e. something to pound on?
 local function IsDoorShut( door )
+	if door.m_infectedDoorBroken then return false end
 	if IsPropDoor( door ) then
 		return GetDoorState( door ) == DOOR_STATE_CLOSED
 	end
 	return IsDoorLocked( door )
 end
+
+-- CPropDoorRotatingBreakable::Event_Killed: open the area portals, throw the door off its hinges and remove it.
+-- GMod doors can't be killed and map logic may still reference them, so hide the door and throw a physics copy.
+local function BreakPropDoor( door, attacker, push )
+	if door.m_infectedDoorBroken then return end
+	door.m_infectedDoorBroken = true
+
+	local pos, ang = door:GetPos(), door:GetAngles()
+
+	-- opening keeps the area portals the door controls open; locking stops anyone closing them on a door that isn't there
+	door:Input( "Unlock" )
+	door:Input( "OpenAwayFrom", attacker, attacker, "!activator" )
+	door:Input( "Lock" )
+	door:SetNoDraw( true )
+	door:DrawShadow( false )
+	door:SetNotSolid( true )
+	local doorPhys = door:GetPhysicsObject()
+	if IsValid( doorPhys ) then doorPhys:EnableCollisions( false ) end
+
+	-- _override skips prop_data's "can't be physics" check on door models
+	local debris = ents.Create( "prop_physics_override" )
+	if not IsValid( debris ) then return end
+
+	local dir = push:GetNormalized()
+	debris:SetModel( door:GetModel() )
+	debris:SetPos( pos + dir * 10 )	-- offset some so it isn't spawned stuck in the frame
+	debris:SetAngles( ang )
+	debris:SetSkin( door:GetSkin() )
+	for _, group in ipairs( door:GetBodyGroups() ) do debris:SetBodygroup( group.id, door:GetBodygroup( group.id ) ) end
+	debris:SetMaterial( door:GetMaterial() )
+	debris:SetColor( door:GetColor() )
+	debris:SetRenderMode( door:GetRenderMode() )
+	debris:Spawn()
+	debris:SetCollisionGroup( COLLISION_GROUP_DEBRIS )
+
+	local phys = debris:GetPhysicsObject()
+	if not IsValid( phys ) then debris:Remove() return end
+
+	phys:Wake()
+	phys:SetVelocity( dir * 300 )	-- capped like the L4D2 break force so it doesn't go spinning off
+
+	-- PhysBreakSound
+	local surface = util.GetSurfaceData( util.GetSurfaceIndex( phys:GetMaterial() ) )
+	local breakSound = surface and surface.breakSound
+	debris:EmitSound( breakSound and breakSound ~= "" and breakSound or "Wood_Plank.Break" )
+
+	local lifetime = z_door_debris_time:GetFloat()
+	if lifetime > 0 then SafeRemoveEntityDelayed( debris, lifetime ) end
+end
+
+-- the Tank's claw and rocks knock doors off their hinges too
+Terror.BreakPropDoor = BreakPropDoor
 
 --------------------------------------------------------------------------------------------------------------
 -- INextBot immobile status (nextbotinterface.cpp) - not provided by the entity, so tracked here
@@ -411,6 +465,11 @@ function ChaseVictim:Update( me, interval )
 		return self:ChangeTo( LostVictim:New(), "Victim died" )
 	end
 
+	-- a fellow infected is only a victim while it is IT (covered in Boomer bile / a vomit jar)
+	if victim.L4DBiledUntil and victim.L4DBiledUntil <= CurTime() and not Terror.IsValidTarget( victim ) then
+		return self:ChangeTo( LostVictim:New(), "Victim is no longer IT" )
+	end
+
 	UpdateImmobileStatus( me )
 	UpdateAttractGoal( me )
 
@@ -630,20 +689,13 @@ function ChaseVictim:OnContact( me, other )
 			if IsPropDoor( other ) then
 				local state = GetDoorState( other )
 
-				if state == DOOR_STATE_CLOSED then
+				if state == DOOR_STATE_CLOSED and not other.m_infectedDoorBroken then
 					-- bash on the locked door
 					return self:TrySuspendFor( PunchVictim:New( self.m_attackAction, other ) )
 				elseif state == DOOR_STATE_OPEN then
 					if mover:IsStuck() then
 						-- touched an open door that is blocking us - destroy it
-						local info = DamageInfo()
-						info:SetAttacker( me )
-						info:SetInflictor( me )
-						info:SetDamage( 2000.0 )
-						info:SetDamageType( DMG_CLUB )
-						info:SetDamagePosition( me:GetBodyInterface():GetEyePosition() )
-						info:SetDamageForce( mover:GetGroundMotionVector() * 75 * 2000.0 )
-						other:TakeDamageInfo( info )
+						BreakPropDoor( other, me, mover:GetGroundMotionVector() )
 					end
 				end
 			else	-- func_door
@@ -840,7 +892,7 @@ function PunchVictim:Update( me, interval )
 		-- has become a ragdoll
 		return self:Done()
 	elseif IsAnyDoor( victim ) and not IsDoorShut( victim ) then
-		-- GMod: doors are forced open rather than destroyed
+		-- GMod: doors are broken by hand rather than killed
 		return self:Done()
 	end
 
@@ -1221,17 +1273,18 @@ function InfectedAttack:OnPunch( me, victim )
 				local info = MakeMeleeDamage( me, z_door_pound_damage:GetFloat(), forward )
 				victim:TakeDamageInfo( info )
 
-				-- GMod: doors can't be broken, so accumulate the pounding and force it open once "destroyed"
+				-- GMod: doors can't be killed, so accumulate the pounding and break it ourselves once "destroyed"
 				if IsValid( victim ) then
 					victim.m_infectedDoorHealth = ( victim.m_infectedDoorHealth or z_door_health:GetFloat() ) - z_door_pound_damage:GetFloat()
 
 					if victim.m_infectedDoorHealth <= 0 then
 						victim.m_infectedDoorHealth = nil
 
-						victim:Fire( "Unlock" )
 						if IsPropDoor( victim ) then
-							victim:Input( "OpenAwayFrom", me, me, "!activator" )
+							BreakPropDoor( victim, me, forward )
 						else
+							-- func_door is map brushwork, it can't be thrown off its hinges
+							victim:Fire( "Unlock" )
 							victim:Fire( "Open" )
 						end
 					end
@@ -1367,7 +1420,8 @@ function InfectedAttack.IsValidEnemy( ent )
 	end
 
 	-- L4D: L1 Survivors are never enemies. GMod: only valid targets are enemies among characters
-	if IsCharacter( ent ) and not Terror.IsValidTarget( ent ) then
+	-- (plus anything that is IT: biled infected are attacked by the horde)
+	if IsCharacter( ent ) and not Terror.IsValidTarget( ent ) and ( ent.L4DBiledUntil or 0 ) <= CurTime() then
 		return false
 	end
 

@@ -27,6 +27,18 @@ function Terror.IsInfected( ent )
 	return IsValid( ent ) and ent:GetClass() == INFECTED_CLASS
 end
 
+-- Special infected bosses (Tank NPC class names)
+Terror.BossClasses = Terror.BossClasses or { l4d_tank = true }
+Terror.BossList = Terror.BossList or {}	-- array of living boss NPCs
+
+-- Is this entity on the infected team (commons, boss NPCs, players/bots playing a special infected)?
+function Terror.IsInfectedTeam( ent )
+	if not IsValid( ent ) then return false end
+	local cls = ent:GetClass()
+	if cls == INFECTED_CLASS or Terror.BossClasses[ cls ] then return true end
+	return ent:IsPlayer() and ent:GetNW2Bool( "TerrorTank", false )
+end
+
 local function ArrayRemove( list, ent )
 	for i = #list, 1, -1 do
 		if list[ i ] == ent then
@@ -57,7 +69,7 @@ local IGNORED_NPC_CLASSES = {
 
 local function IsCandidateNonPlayer( ent )
 	if not IsValid( ent ) then return false end
-	if ent:GetClass() == INFECTED_CLASS then return false end
+	if ent:GetClass() == INFECTED_CLASS or Terror.BossClasses[ ent:GetClass() ] then return false end
 	if ent:IsNPC() then return not IGNORED_NPC_CLASSES[ ent:GetClass() ] end
 	if ent:IsNextBot() then return true end
 	return false
@@ -74,6 +86,9 @@ hook.Add( "OnEntityCreated", "Terror_TrackTargets", function( ent )
 				for _, inf in ipairs( Terror.InfectedList ) do
 					if IsValid( inf ) then Terror.SetupRelationship( inf, ent ) end
 				end
+				for _, boss in ipairs( Terror.BossList ) do
+					if IsValid( boss ) then Terror.SetupRelationship( boss, ent ) end
+				end
 			end
 		end
 	end )
@@ -81,6 +96,7 @@ end )
 
 hook.Add( "EntityRemoved", "Terror_TrackTargets", function( ent )
 	ArrayRemove( Terror.NonPlayerTargets, ent )
+	ArrayRemove( Terror.BossList, ent )
 	if ent:GetClass() == INFECTED_CLASS then
 		ArrayRemove( Terror.InfectedList, ent )
 	end
@@ -131,10 +147,11 @@ function Terror.IsValidTarget( ent )
 		if ai_ignoreplayers and ai_ignoreplayers:GetBool() then return false end
 		if not ent:Alive() or ent:GetObserverMode() ~= OBS_MODE_NONE then return false end
 		if ent:IsFlagSet( FL_NOTARGET ) then return false end
+		if ent:GetNW2Bool( "TerrorTank", false ) then return false end
 		return true
 	end
 
-	if ent:GetClass() == INFECTED_CLASS then return false end
+	if ent:GetClass() == INFECTED_CLASS or Terror.BossClasses[ ent:GetClass() ] then return false end
 
 	if ent:IsNPC() then
 		if not z_target_npcs:GetBool() then return false end

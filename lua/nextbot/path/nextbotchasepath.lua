@@ -158,11 +158,23 @@ NB.ChasePathClass = ChasePath
 local nb_chase_lead_time = CreateConVar( "nb_chase_lead_time", "2", FCVAR_CHEAT )
 local z_max_path_length = CreateConVar( "z_max_path_length", "5000", FCVAR_CHEAT )
 
+-- GMod's (SDK2013) IsAtGoal only skips a goal we've passed if the next node is also reachable
+-- (L4D's accepts either), and Approach() stops exactly on the goal. With no proximity tolerance a
+-- goal next to a railing or drop-down could never be reached - the bot parked on it, twitching.
+local CHASE_GOAL_TOLERANCE = 25
+
+local function ReachedEnd( me, endPos, subject )
+	local feet = me:GetPos()
+	local tol = CHASE_GOAL_TOLERANCE + 1
+	if endPos and ( endPos - feet ):Length2D() <= tol then return true end
+	return ( subject:GetPos() - feet ):Length2D() <= tol
+end
+
 function NB.ChasePath()
 	local o = setmetatable( {}, ChasePath )
 	o.m_path = Path( "Chase" )
 	o.m_path:SetMinLookAheadDistance( 50 )
-	o.m_path:SetGoalTolerance( 0 )
+	o.m_path:SetGoalTolerance( CHASE_GOAL_TOLERANCE )
 	o.m_segments = nil
 	o.m_computeTime = -1
 	o.m_wasValid = false
@@ -191,12 +203,18 @@ function ChasePath:Update( me, subject )
 	end
 
 	local path = self.m_path
-	local before = path:IsValid() and path:GetAge() or -1
+	local hadPath = path:IsValid()
+	local before = hadPath and path:GetAge() or -1
+	local oldEnd = hadPath and path:GetEnd() or nil
 
-	if self.m_costFn then
-		path:Chase( me, subject, self.m_costFn )
-	else
-		path:Chase( me, subject )
+	self:Chase( me, subject )
+
+	if not path:IsValid() and hadPath and ReachedEnd( me, oldEnd, subject ) then
+		-- caught up with the end of the path - not a failure, keep chasing from here
+		me:NB_Event( "OnMoveToSuccess", self )
+		self:Chase( me, subject )
+		if not path:IsValid() then return end
+		before = -1
 	end
 
 	if not path:IsValid() then
@@ -225,6 +243,14 @@ function ChasePath:Update( me, subject )
 	if nb_path_draw:GetBool() then path:Draw() end
 
 	if mover and mover.CheckClimb then mover:CheckClimb( self ) end
+end
+
+function ChasePath:Chase( me, subject )
+	if self.m_costFn then
+		self.m_path:Chase( me, subject, self.m_costFn )
+	else
+		self.m_path:Chase( me, subject )
+	end
 end
 
 -- Called by the locomotor after using a ladder

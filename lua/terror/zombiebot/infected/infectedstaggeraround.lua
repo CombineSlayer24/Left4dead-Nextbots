@@ -117,6 +117,11 @@ function InfectedStaggerAround:OnContact( me, other )
 		return self:TryContinue()
 	end
 
+	-- L4D never reported infected touching each other - don't about-face for every friend we brush past
+	if not isWorld and Terror.IsInfected( other ) then
+		return self:TryContinue()
+	end
+
 	local result = TraceContact( me )
 	if result.StartSolid then
 		return self:TryContinue()

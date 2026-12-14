@@ -39,29 +39,6 @@ function Models.NormalizePath( path )
 
 end
 
-function Models.HasAnimations( ent )
-	if #ent:GetBodyGroups() == 0 then return false, "model has no body parts" end
-
-	local found = {}
-	local count = ent.GetSequenceCount and ent:GetSequenceCount() or #( ent:GetSequenceList() or {} ) + 1
-	for seq = 0, count - 1 do
-		local info = ent:GetSequenceInfo( seq )
-
-		if info and info.activityname then
-			found[ string.upper( info.activityname ) ] = true
-		end
-
-	end
-
-	for _, activity in ipairs( REQUIRED_ACTIVITIES ) do
-		if not found[ activity ] then return false, "missing " .. activity end
-
-	end
-
-	return true
-
-end
-
 -- 100 takes priority. Otherwise these are weights, not independent dice rolls.
 function Models.BuildChoices( rows )
 	local choices, guaranteed = {}, {}
@@ -210,25 +187,15 @@ local function ReadAnimationMetadata( path, visiting, depth )
 
 end
 
-local function CreateProbe()
-	local probe = ents.Create( "base_anim" )
-
-	if not IsValid( probe ) then return nil end
-
-	probe:SetNoDraw( true )
-	return probe
-
-end
-
-local function CheckModel( path, probe )
+-- Validation only reads MDL headers. SetModel/PrecacheModel would put the model in the networked
+-- precache table and make every client load it and its textures; that waits until one actually spawns.
+local function CheckModel( path )
 	local cached = validationCache[ path ]
 	if cached then return cached.valid, cached.reason end
 
 	local valid, reason = false, "model is not installed or cannot be loaded"
 
 	if file.Exists( path, "GAME" ) then
-		-- Anything we can't read here never goes native. Stock GMod is mostly v44 models,
-		-- and SetModel on thousands of them would flood the precache table.
 		local metadata = ReadAnimationMetadata( path, {}, 0 )
 		if not metadata or not metadata.complete then
 			reason = "unsupported or unreadable model (needs an L4D-era v48/v49 model)"
@@ -249,20 +216,7 @@ local function CheckModel( path, probe )
 			end
 		end
 
-		if not util_IsValidModel( path ) then
-			validationCache[ path ] = { valid = false, reason = reason }
-			return false, reason
-		end
-
-		local owned = not IsValid( probe )
-		if owned then probe = CreateProbe() end
-
-		if not IsValid( probe ) then return false, "could not create an animation probe" end
-
-		probe:SetModel( path )
-		valid, reason = Models.HasAnimations( probe )
-
-		if owned then probe:Remove() end
+		if util_IsValidModel( path ) then valid, reason = true, nil end
 	end
 
 	validationCache[ path ] = { valid = valid, reason = reason }
@@ -297,8 +251,6 @@ end
 
 local function BuildDefaults()
 	local paths, dirs, head = {}, { "models/infected" }, 1
-	local probe = CreateProbe()
-	if not probe then ErrorNoHalt( "[L4D Infected] Cannot inspect infected models.\n" ) return end
 
 	while head <= #dirs do
 		local dir = dirs[ head ]
@@ -308,13 +260,12 @@ local function BuildDefaults()
 		for _, name in ipairs( folders ) do dirs[ #dirs + 1 ] = dir .. "/" .. name end
 		for _, name in ipairs( files ) do
 			local path = Models.NormalizePath( dir .. "/" .. name )
-			if path and CheckModel( path, probe ) then paths[ #paths + 1 ] = path end
+			if path and CheckModel( path ) then paths[ #paths + 1 ] = path end
 
 		end
 
 	end
 
-	probe:Remove()
 	metadataCache = {}
 	BuildAutomaticLists( paths )
 
@@ -322,12 +273,16 @@ end
 
 local warnedForcedModel
 
+local function ForcedModelName()
+	local name = string_lower( string_Trim( z_forcezombiemodelname:GetString() ):gsub( "\\", "/" ) )
+	local forced = name:find( "^models/" ) and name or "models/infected/" .. name
+	if not forced:lower():find( "%.mdl$" ) then forced = forced .. ".mdl" end
+	return name, Models.NormalizePath( forced )
+end
+
 function Terror.SelectInfectedModel()
 	if z_forcezombiemodel:GetBool() then
-		local name = string_lower( string_Trim( z_forcezombiemodelname:GetString() ):gsub( "\\", "/" ) )
-		local forced = name:find( "^models/" ) and name or "models/infected/" .. name
-		if not forced:lower():find( "%.mdl$" ) then forced = forced .. ".mdl" end
-		forced = Models.NormalizePath( forced )
+		local name, forced = ForcedModelName()
 
 		if forced and CheckModel( forced ) then return forced end
 
@@ -351,6 +306,49 @@ function Terror.SelectInfectedModel()
 	return list[ math.random( #list ) ]
 
 end
+
+-- Map load warm-up: find/validate the spawnable models and read their footstep data now, instead of
+-- stalling the first infected spawn on the models/infected scan and file reads. No precaching: clients
+-- load a model's textures only once an infected using it spawns.
+local function WarmUp()
+	local began = SysTime()
+	local models, seen = {}, {}
+	local function Add( path )
+		if path and not seen[ path ] then seen[ path ] = true models[ #models + 1 ] = path end
+	end
+
+	if automatic then
+		if not defaultCommon then BuildDefaults() end
+		for _, path in ipairs( defaultCommon or {} ) do Add( path ) end
+		for _, path in ipairs( defaultUncommon or {} ) do Add( path ) end
+	else
+		for _, row in ipairs( pool ) do
+			if CheckModel( row.model ) then Add( row.model ) end
+		end
+	end
+
+	if z_forcezombiemodel:GetBool() then
+		local _, forced = ForcedModelName()
+		if forced and CheckModel( forced ) then Add( forced ) end
+	end
+
+	if Terror.ZombieBot and Terror.ZombieBot.PrecacheFootsteps then
+		Terror.ZombieBot.PrecacheFootsteps( models )
+	end
+
+	MsgC( Color( 120, 200, 120 ), string.format( "[L4D Infected NextBot] prepared %d infected models (%.2fs)\n", #models, SysTime() - began ) )
+end
+
+local warmedUp = false
+local function WarmUpOnce()
+	if warmedUp then return end
+	warmedUp = true
+	WarmUp()
+end
+
+hook.Add( "InitPostEntity", "L4DInfected_WarmUp", WarmUpOnce )
+-- another addon's InitPostEntity hook can return early and skip ours; also covers a Lua refresh mid-map
+timer.Simple( 0, WarmUpOnce )
 
 local function ValidatePool( rows )
 	if not istable( rows ) or #rows == 0 or #rows > Models.MaxPoolSize then
@@ -492,20 +490,17 @@ local function FlushScan( done )
 end
 
 local function StartScan()
-	local probe = CreateProbe()
-	if not probe then return false, "Could not create the model discovery probe." end
-
 	validationCache, metadataCache = {}, {}
 	catalog = {}
 	scan = {
-		probe = probe, dirs = { "models" }, seen = { models = true }, dirHead = 1,
+		dirs = { "models" }, seen = { models = true }, dirHead = 1,
 		files = {}, fileHead = 1, inspected = 0, pending = {}, nextSend = 0,
 	}
 
 	hook.Add( "Think", SCAN_HOOK, function()
 		local started, processed, directories = SysTime(), 0, 0
 
-		-- Header reads are cheap, real model loads aren't. Stop after one of those per tick.
+		-- Header reads are cheap, IsValidModel loads aren't. Stop after one of those per tick.
 		while SysTime() - started < 0.003 and processed < 64 do
 			local path = scan.files[ scan.fileHead ]
 
@@ -514,7 +509,7 @@ local function StartScan()
 				scan.inspected = scan.inspected + 1
 				processed = processed + 1
 
-				if CheckModel( path, scan.probe ) then
+				if CheckModel( path ) then
 					catalog[ #catalog + 1 ] = path
 					scan.pending[ #scan.pending + 1 ] = path
 					if #scan.pending == BATCH_SIZE then FlushScan( false ) end
@@ -546,7 +541,6 @@ local function StartScan()
 				catalogInspected = scan.inspected
 				metadataCache = {}
 				FlushScan( true )
-				scan.probe:Remove()
 				scan = nil
 				watchers = {}
 				hook.Remove( "Think", SCAN_HOOK )
@@ -631,14 +625,11 @@ net.Receive( NET_SAVE, function( len, ply )
 	automatic, pool = useAutomatic, rows
 	choices, total = Models.BuildChoices( pool )
 	revision = ( revision + 1 ) % 4294967296
+	WarmUp()
 	SendPool( ply, true, useAutomatic and "Automatic models enabled." or "Model pool saved." )
 
 end )
 
 hook.Add( "PlayerDisconnected", "L4DInfected_ModelPool", function( ply )
 	watchers[ ply ], requestTimes[ ply ] = nil, nil
-end )
-
-hook.Add( "ShutDown", "L4DInfected_ModelScan", function()
-	if scan and IsValid( scan.probe ) then scan.probe:Remove() end
 end )

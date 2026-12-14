@@ -19,12 +19,33 @@ function Terror.ResolveSoundName( name )
 	return Terror.SoundAliases[ name ] or name
 end
 
--- file -> { marker name proving it's L4D2's copy (HL2 ships files with the same names), names to register or true for all }
+-- file -> { marker name proving it's L4D2's copy (HL2 ships files with the same names),
+--           names to register, a name prefix to register, or true for all }
 local SCRIPTS = {
 	{ "scripts/game_sounds_infected_common.txt", "Zombie.Punch", true },
 	{ "scripts/game_sounds_player.txt", "Weapon.HitInfected", { "Weapon.HitInfected", "Player.HitInternal", "Blood.Spurt" } },
 	{ "scripts/game_sounds_doors.txt", "WoodenDoor.Pound", { "WoodenDoor.Pound" } },
+	-- C_Infected::GetFootstepSound footsteps ("Infected." .. surface step sound)
+	{ "scripts/game_sounds_physics.txt", "Infected.Default.RunLeft", "Infected." },
+	{ "scripts/game_sounds_physics.txt", "Clown.Default.RunRight", { "Clown.Default.RunRight" } },
+	-- Tank
+	{ "scripts/game_sounds_infected_special.txt", "HulkZombie.Punch", "HulkZombie." },
+	{ "scripts/game_sounds_player.txt", "Claw.Swing", { "Claw.Swing", "Claw.Hit", "Claw.HitFlesh" } },
+	{ "scripts/game_sounds_physics.txt", "Tank.Default.RunLeft", "Tank." },
+	{ "scripts/game_sounds_weapons.txt", "Pistol.Fire", true },
+	{ "scripts/game_sounds_weapons_dlc1.txt", "M60.Fire", "M60." },
+	{ "scripts/game_sounds_weapons_dlc2.txt", "M60.Fire", "M60." },
+	{ "scripts/game_sounds_player.txt", "PainPills.Use", { "PainPills.Use", "Weapon.Swing", "Player.AmmoPackUse" } },
+	{ "scripts/game_sounds_weapons_dlc1.txt", "GolfClub.Miss", "GolfClub." },
 }
+for _, who in ipairs( { "gambler", "producer", "coach", "mechanic", "namvet", "teengirl", "biker", "manager" } ) do
+	for _, suffix in ipairs( { "", "_dlc1", "_dlc2", "_dlc3" } ) do
+		SCRIPTS[ #SCRIPTS + 1 ] = { "scripts/game_sounds_" .. who .. suffix .. ".txt", "wave", true }
+	end
+end
+for _, who in ipairs( { "biker", "manager", "teengirl" } ) do
+	SCRIPTS[ #SCRIPTS + 1 ] = { "scripts/game_sounds_l4d1dlc2_" .. who .. ".txt", "wave", true }
+end
 
 --------------------------------------------------------------------------------------------------------------
 -- KeyValues tokenizer: the files hold many root keys, which util.KeyValuesToTable can't parse, and duplicate
@@ -101,7 +122,7 @@ local function ToNumber( s )
 	s = string.Trim( s )
 	local n = NAMED[ string.upper( s ) ] or tonumber( s )
 	if n then return n end
-	local db = string.match( s, "^SNDLVL_(%d+)[dD][bB]$" )
+	local db = string.match( string.upper( s ), "^SNDLVL_(%d+)DB$" )
 	if db then return tonumber( db ) end
 	n = _G[ s ]
 	return isnumber( n ) and n or nil
@@ -209,7 +230,7 @@ end
 local function ReadL4D2Script( filename, marker, paths )
 	for _, pathID in ipairs( paths ) do
 		local ok, text = pcall( file.Read, filename, pathID )
-		if ok and isstring( text ) and string.find( text, "\"" .. marker .. "\"", 1, true ) then
+		if ok and isstring( text ) and ( not marker or string.find( text, "\"" .. marker .. "\"", 1, true ) ) then
 			return text
 		end
 	end
@@ -222,16 +243,20 @@ function Terror.LoadL4DSoundScripts()
 	for _, script in ipairs( SCRIPTS ) do
 		local text = ReadL4D2Script( script[ 1 ], script[ 2 ], paths )
 		if text then
-			local wanted
+			local wanted, prefix
 			if istable( script[ 3 ] ) then
 				wanted = {}
 				for _, n in ipairs( script[ 3 ] ) do wanted[ string.lower( n ) ] = true end
+			elseif isstring( script[ 3 ] ) then
+				prefix = string.lower( script[ 3 ] )
 			end
 
 			local entries = ParseBlock( Tokenize( text ), 1 )
 			for _, entry in ipairs( entries ) do
 				local name, kv = entry[ 1 ], entry[ 2 ]
-				if istable( kv ) and ( not wanted or wanted[ string.lower( name ) ] ) then
+				local lname = string.lower( name )
+				if istable( kv ) and ( not wanted or wanted[ lname ] )
+					and ( not prefix or string.sub( lname, 1, #prefix ) == prefix ) then
 					-- HL2 already defines some of these (Zombie.Die, Zombie.Alert, Zombie.AttackMiss): never override
 					-- them, register L4D2's version under an alias that Terror.EmitSound resolves
 					local regName = name
@@ -247,6 +272,16 @@ function Terror.LoadL4DSoundScripts()
 	end
 
 	return count
+end
+
+-- Read any L4D2 KeyValues script (one with several root keys) as an ordered list of { key, value } pairs
+function Terror.ReadL4D2KeyValues( filename, marker )
+	local text = ReadL4D2Script( filename, marker, GetSearchPaths() )
+	return text and ParseBlock( Tokenize( text ), 1 ) or nil
+end
+
+function Terror.ReadL4D2Text( filename )
+	return ReadL4D2Script( filename, nil, GetSearchPaths() )
 end
 
 local count = Terror.LoadL4DSoundScripts()
